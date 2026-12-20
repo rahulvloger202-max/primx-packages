@@ -1,0 +1,114 @@
+name: Build PrimX Native Termux Bootstrap (com.primx)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-bootstrap-arm64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - name: Free Runner Disk Space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/share/swift /opt/hostedtoolcache/CodeQL || true
+          df -h
+
+      - name: Clone termux-packages
+        run: |
+          git clone --depth=1 https://github.com/termux/termux-packages.git termux-packages
+
+      - name: Configure Package Name to com.primx
+        working-directory: termux-packages
+        run: |
+          sed -i 's/TERMUX_APP__PACKAGE_NAME="com.termux"/TERMUX_APP__PACKAGE_NAME="com.primx"/g' scripts/properties.sh
+          sed -i 's/TERMUX_APP_PACKAGE="com.termux"/TERMUX_APP_PACKAGE="com.primx"/g' scripts/properties.sh
+          grep -E "TERMUX_APP.*PACKAGE|TERMUX_BASE_DIR|TERMUX_PREFIX" scripts/properties.sh
+
+      - name: Build Native com.primx Bootstrap (aarch64)
+        working-directory: termux-packages
+        run: |
+          ./scripts/run-docker.sh bash -c '
+            set -e
+            sudo mkdir -p /data/data/com.primx/files/usr /data/data/com.primx/files/home /data/data/com.primx/cache
+            sudo chown -R $(id -u):$(id -g) /data/data/com.primx
+            ./scripts/build-bootstraps.sh --architectures aarch64
+          '
+
+      - name: Repack Ultra-Compact .tar.xz + Core DEBs
+        working-directory: termux-packages
+        run: |
+          mkdir -p ../release_out
+          BOOT_ZIP=$(find . -maxdepth 3 -name "bootstrap-aarch64.zip" | head -n 1)
+          if [ -z "$BOOT_ZIP" ]; then
+            echo "ERROR: bootstrap-aarch64.zip not found!"
+            exit 1
+          fi
+          echo "Found bootstrap: $BOOT_ZIP"
+          cp "$BOOT_ZIP" ../release_out/primx_bootstrap_arm64.zip
+
+          python3 - "$BOOT_ZIP" ../stage_usr << 'PYEOF'
+          import os, sys, zipfile
+          zpath, out_root = sys.argv[1], sys.argv[2]
+          usr_dir = os.path.join(out_root, "usr")
+          os.makedirs(usr_dir, exist_ok=True)
+          with zipfile.ZipFile(zpath, "r") as z:
+              z.extractall(usr_dir)
+          sym_file = os.path.join(usr_dir, "SYMLINKS.txt")
+          if os.path.isfile(sym_file):
+              with open(sym_file, "r", encoding="utf-8") as f:
+                  for line in f:
+                      line = line.strip()
+                      if "\u2190" not in line:
+                          continue
+                      target, link_rel = line.split("\u2190", 1)
+                      link_path = os.path.join(usr_dir, link_rel)
+                      os.makedirs(os.path.dirname(link_path), exist_ok=True)
+                      if os.path.lexists(link_path):
+                          os.remove(link_path)
+                      os.symlink(target, link_path)
+              os.remove(sym_file)
+          for d in ("bin", "libexec", "lib/apt/methods"):
+              dp = os.path.join(usr_dir, d)
+              if os.path.isdir(dp):
+                  for r, _, fs in os.walk(dp):
+                      for fn in fs:
+                          fp = os.path.join(r, fn)
+                          if not os.path.islink(fp):
+                              os.chmod(fp, 0o755)
+          with open(os.path.join(usr_dir, ".primx_native"), "w", encoding="utf-8") as f:
+              f.write("com.primx\narm64-v8a\n")
+          PYEOF
+
+          echo "Verifying com.primx prefix inside native bash:"
+          strings ../stage_usr/usr/bin/bash | grep -m 3 "com.primx" || true
+
+          tar -C ../stage_usr -cf - usr | xz -9e -T0 > ../release_out/primx_native_arm64.tar.xz
+          if [ -d output ] && ls output/*.deb >/dev/null 2>&1; then
+            tar -C output -cf - . | xz -6 -T0 > ../release_out/primx_core_debs_arm64.tar.xz
+          fi
+          ls -lh ../release_out
+
+      - name: Publish to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v1-native-arm64"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release_out/* --clobber
+          else
+            gh release create "$TAG" release_out/* \
+              --title "PrimX Native Termux Bootstrap (com.primx arm64)" \
+              --notes "Native com.primx arm64-v8a bootstrap (zero PRoot) + core .deb packages."
+          fi
+          echo "Release URL: https://github.com/${{ github.repository }}/releases/tag/${TAG}" > release_links.txt
+          echo "Direct .tar.xz: https://github.com/${{ github.repository }}/releases/download/${TAG}/primx_native_arm64.tar.xz" >> release_links.txt
+          cat release_links.txt
+
+      - name: Upload Tiny Release Info Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: primx-release-links
+          path: release_links.txt
