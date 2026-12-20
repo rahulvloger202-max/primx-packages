@@ -30,9 +30,14 @@ jobs:
       - name: Build Native com.primx Bootstrap (aarch64)
         working-directory: termux-packages
         run: |
+          sudo modprobe fuse || true
           docker pull ghcr.io/termux/package-builder:latest
           docker rm -f termux-builder || true
           docker run -d --name termux-builder \
+            --device /dev/fuse \
+            --cap-add SYS_ADMIN \
+            --security-opt apparmor=unconfined \
+            --security-opt seccomp=unconfined \
             -v "$PWD:/home/builder/termux-packages" \
             -w /home/builder/termux-packages \
             ghcr.io/termux/package-builder:latest \
@@ -40,6 +45,7 @@ jobs:
 
           docker exec -u root termux-builder bash -c '
             set -e
+            chmod 666 /dev/fuse || true
             mkdir -p /data/data/com.primx/files/usr /data/data/com.primx/files/home /data/data/com.primx/cache
             chown -R builder:builder /data/data /home/builder
           '
