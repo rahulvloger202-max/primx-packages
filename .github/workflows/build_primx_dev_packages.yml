@@ -1,0 +1,189 @@
+name: Build PrimX Native Dev Packages (com.primx)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build_primx_dev_packages.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  build-pack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pack: tools
+            pkgs: "nano vim unzip zip which tree file jq wget rsync openssh tmux"
+          - pack: git
+            pkgs: "git make patch diffutils"
+          - pack: python
+            pkgs: "python"
+          - pack: nodejs
+            pkgs: "nodejs-lts"
+          - pack: clang
+            pkgs: "clang cmake ninja"
+    steps:
+      - name: Free Runner Disk Space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/share/swift /usr/hostedtoolcache /usr/local/.ghcup /usr/local/share/boost /usr/local/share/powershell || true
+          df -h /
+
+      - name: Clone & Configure com.primx
+        run: |
+          rm -rf termux-packages
+          git clone --depth=1 -q https://github.com/termux/termux-packages.git termux-packages
+          cd termux-packages
+          sed -i 's/TERMUX_APP__PACKAGE_NAME="com.termux"/TERMUX_APP__PACKAGE_NAME="com.primx"/g' scripts/properties.sh
+          sed -i 's/TERMUX_APP_PACKAGE="com.termux"/TERMUX_APP_PACKAGE="com.primx"/g' scripts/properties.sh
+
+      - name: Build ${{ matrix.pack }} Packages (aarch64)
+        working-directory: termux-packages
+        run: |
+          sudo modprobe fuse || true
+          docker pull -q ghcr.io/termux/package-builder:latest
+          docker rm -f termux-builder >/dev/null 2>&1 || true
+          docker run -d --name termux-builder \
+            --device /dev/fuse \
+            --cap-add SYS_ADMIN \
+            --security-opt apparmor=unconfined \
+            --security-opt seccomp=unconfined \
+            -v "$PWD:/home/builder/termux-packages" \
+            -w /home/builder/termux-packages \
+            ghcr.io/termux/package-builder:latest \
+            sleep infinity >/dev/null
+
+          docker exec -u root termux-builder bash -c '
+            set -e
+            chmod 666 /dev/fuse || true
+            mkdir -p /data/data/com.primx/files/usr /data/data/com.primx/files/home /data/data/com.primx/cache
+            chown -R builder:builder /data/data /home/builder
+          '
+
+          cat << 'BUILD_SH' > run_dev_pack.sh
+          #!/usr/bin/env bash
+          set -u
+          git config --global --add safe.directory "*"
+          PACK="$1"
+          shift
+          SUMMARY="/home/builder/termux-packages/pack_${PACK}_status.txt"
+          echo "=== PACK: $PACK ===" > "$SUMMARY"
+          OK_LIST=""
+          FAIL_LIST=""
+          for PKG in "$@"; do
+            echo "[Building $PKG...]"
+            LOG="/tmp/build_${PKG}.log"
+            if ./build-package.sh -a aarch64 "$PKG" > "$LOG" 2>&1; then
+              echo "  [OK] $PKG" | tee -a "$SUMMARY"
+              OK_LIST="$OK_LIST $PKG"
+            else
+              echo "  [FAIL] $PKG" | tee -a "$SUMMARY"
+              tail -n 12 "$LOG" | sed 's/^/    /' >> "$SUMMARY"
+              FAIL_LIST="$FAIL_LIST $PKG"
+            fi
+          done
+          echo "OK:$OK_LIST | FAIL:$FAIL_LIST" >> "$SUMMARY"
+          [ -n "$OK_LIST" ]
+          BUILD_SH
+          chmod 755 run_dev_pack.sh
+
+          RC=0
+          docker exec -u builder -e HOME=/home/builder termux-builder \
+            bash /home/builder/termux-packages/run_dev_pack.sh "${{ matrix.pack }}" ${{ matrix.pkgs }} || RC=$?
+          docker rm -f termux-builder >/dev/null 2>&1 || true
+          sudo chown -R $(id -u):$(id -g) . || true
+          mkdir -p ../pack_out
+          cp -f output/*.deb ../pack_out/ 2>/dev/null || true
+          cp -f pack_*_status.txt ../pack_out/ 2>/dev/null || true
+          ls -lh ../pack_out | head -n 30
+          exit $RC
+
+      - name: Upload Built DEBs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debs-${{ matrix.pack }}
+          path: pack_out/
+          if-no-files-found: ignore
+
+  publish-apt-repo:
+    needs: [build-pack]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install APT Repo Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq dpkg-dev apt-utils xz-utils
+
+      - name: Download Core & Built DEBs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p raw_debs apt_repo
+          if gh release download v1-native-arm64 -p "primx_core_debs_arm64.tar.xz" -D . -R "${{ github.repository }}" 2>/dev/null; then
+            tar -xJf primx_core_debs_arm64.tar.xz -C raw_debs 2>/dev/null || true
+          fi
+
+      - name: Download Matrix Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: matrix_artifacts
+          merge-multiple: true
+
+      - name: Build Clean Flat APT Index
+        run: |
+          find matrix_artifacts -type f -name "*.deb" -exec cp -f {} raw_debs/ \; 2>/dev/null || true
+          echo "=== PRIMX DEV PACKAGES STATUS ===" > primx_dev_status.txt
+          cat matrix_artifacts/pack_*_status.txt >> primx_dev_status.txt 2>/dev/null || true
+
+          python3 - << 'PYEOF'
+          import os, re, shutil
+          src, dst = "raw_debs", "apt_repo"
+          seen = {}
+          for fn in sorted(os.listdir(src)):
+              if not fn.endswith(".deb"):
+                  continue
+              safe = re.sub(r"[^A-Za-z0-9._-]", "-", fn)
+              seen[safe] = os.path.join(src, fn)
+          for safe, full in seen.items():
+              shutil.copy2(full, os.path.join(dst, safe))
+          print("Total sanitized DEBs:", len(seen))
+          PYEOF
+
+          cd apt_repo
+          dpkg-scanpackages --multiversion . > Packages
+          gzip -9kf Packages
+          apt-ftparchive \
+            -o APT::FTPArchive::Release::Origin="PrimX" \
+            -o APT::FTPArchive::Release::Label="PrimX Native" \
+            -o APT::FTPArchive::Release::Suite="stable" \
+            -o APT::FTPArchive::Release::Architectures="aarch64 all" \
+            release . > ../Release
+          mv ../Release ./Release
+          echo "Total DEBs in apt-arm64: $(ls -1 *.deb 2>/dev/null | wc -l)" | tee -a ../primx_dev_status.txt
+
+      - name: Publish apt-arm64 Release & 4KB Status
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="apt-arm64"
+          if ! gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release create "$TAG" -R "${{ github.repository }}" \
+              --target main \
+              --title "PrimX Native APT Repo (com.primx arm64)" \
+              --notes "Native com.primx aarch64 .deb packages and APT index."
+          fi
+          find apt_repo -maxdepth 1 -type f | sort | xargs -n 20 gh release upload "$TAG" --clobber -R "${{ github.repository }}"
+
+          LTAG="latest-log"
+          if gh release view "$LTAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$LTAG" primx_dev_status.txt --clobber -R "${{ github.repository }}" >/dev/null
+          else
+            gh release create "$LTAG" primx_dev_status.txt -R "${{ github.repository }}" \
+              --target main --title "PrimX Latest Build Log (4KB)" --notes "Compact status log." >/dev/null
+          fi
