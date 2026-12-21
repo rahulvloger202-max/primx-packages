@@ -121,6 +121,7 @@ jobs:
             set -e
             chmod 666 /dev/fuse || true
             mkdir -p /data/data/com.primx/files/usr /data/data/com.primx/files/home /data/data/com.primx/cache
+            printf "retry = 5\nretry-delay = 5\nconnect-timeout = 30\n" > /home/builder/.curlrc
             chown -R builder:builder /data/data /home/builder
           '
 
@@ -162,7 +163,7 @@ jobs:
           sudo chown -R $(id -u):$(id -g) . || true
           mkdir -p ../batch_out
           # Skip *-static_*.deb to stay well under GitHub 1000-asset release limit
-          find output -maxdepth 1 -type f -name "*.deb" ! -name "*-static_*.deb" -exec cp -f {} ../batch_out/ \; 2>/dev/null || true
+          for f in output/*.deb; do [ -f "$f" ] || continue; b="$(basename "$f")"; case "$b" in *-static_*.deb) continue ;; esac; s="$(printf '%s' "$b" | sed 's/[^A-Za-z0-9._-]/-/g')"; cp -f "$f" "../batch_out/$s"; done
           cp -f primx_queue_status.txt primx_queue_failed.txt ../batch_out/ 2>/dev/null || true
 
       - name: Upload Batch Artifact
