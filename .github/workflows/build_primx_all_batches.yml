@@ -1,0 +1,191 @@
+name: Build PrimX All Packages Batched (com.primx)
+
+on:
+  workflow_dispatch:
+    inputs:
+      start_index:
+        description: "Starting package index (0 based)"
+        required: true
+        default: "0"
+        type: string
+      batch_size:
+        description: "Number of packages per run"
+        required: true
+        default: "15"
+        type: string
+      auto_chain:
+        description: "Automatically trigger next batch after completion"
+        required: true
+        default: "true"
+        type: choice
+        options:
+          - "true"
+          - "false"
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  build-batch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Free Runner Disk Space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/share/swift \
+            /usr/hostedtoolcache /opt/hostedtoolcache /usr/local/.ghcup \
+            /usr/local/share/boost /usr/local/share/powershell \
+            /usr/local/lib/node_modules /var/cache/apt/archives/* || true
+          docker system prune -af || true
+          df -h /
+
+      - name: Clone & Configure com.primx
+        run: |
+          rm -rf termux-packages
+          git clone --depth=1 -q https://github.com/termux/termux-packages.git termux-packages
+          cd termux-packages
+          sed -i 's/TERMUX_APP__PACKAGE_NAME="com.termux"/TERMUX_APP__PACKAGE_NAME="com.primx"/g' scripts/properties.sh
+          sed -i 's/TERMUX_APP_PACKAGE="com.termux"/TERMUX_APP_PACKAGE="com.primx"/g' scripts/properties.sh
+          sed -i -E '/TERMUX_PKG_DEPENDS=/s/\bless, *//g; /TERMUX_PKG_DEPENDS=/s/, *\bless\b//g' packages/git/build.sh || true
+
+      - name: Run Batch Build (aarch64)
+        env:
+          START_IDX: "${{ inputs.start_index }}"
+          BATCH_SZ: "${{ inputs.batch_size }}"
+        working-directory: termux-packages
+        run: |
+          sudo modprobe fuse || true
+          docker pull -q ghcr.io/termux/package-builder:latest
+          docker rm -f termux-builder >/dev/null 2>&1 || true
+          docker run -d --name termux-builder \
+            --device /dev/fuse \
+            --cap-add SYS_ADMIN \
+            --security-opt apparmor=unconfined \
+            --security-opt seccomp=unconfined \
+            -v "$PWD:/home/builder/termux-packages" \
+            -w /home/builder/termux-packages \
+            ghcr.io/termux/package-builder:latest \
+            sleep infinity >/dev/null
+
+          docker exec -u root termux-builder bash -c '
+            set -e
+            chmod 666 /dev/fuse || true
+            mkdir -p /data/data/com.primx/files/usr /data/data/com.primx/files/home /data/data/com.primx/cache
+            chown -R builder:builder /data/data /home/builder
+          '
+
+          cat << 'BATCH_SH' > run_batch.sh
+          #!/usr/bin/env bash
+          set -u
+          git config --global --add safe.directory "*"
+          START="$1"
+          SIZE="$2"
+          mapfile -t ALL_PKGS < <(find packages -maxdepth 2 -name "build.sh" | awk -F/ '{print $2}' | sort)
+          TOTAL="${#ALL_PKGS[@]}"
+          END=$((START + SIZE))
+          [ "$END" -gt "$TOTAL" ] && END="$TOTAL"
+
+          SUMMARY="/home/builder/termux-packages/batch_${START}_${END}_status.txt"
+          echo "=== BATCH [$START .. $END] of $TOTAL ===" > "$SUMMARY"
+          echo "NEXT_START=$END" >> "$SUMMARY"
+
+          for (( i=START; i<END; i++ )); do
+            PKG="${ALL_PKGS[$i]}"
+            echo "[$((i+1))/$TOTAL] Building $PKG... (Free: $(df -h / | awk 'NR==2{print $4}'))"
+            LOG="/tmp/build_${PKG}.log"
+            if TERMUX_MAKE_PROCESSES=2 ./build-package.sh -a aarch64 "$PKG" > "$LOG" 2>&1; then
+              echo "  [OK] $PKG" | tee -a "$SUMMARY"
+            else
+              echo "  [FAIL] $PKG" | tee -a "$SUMMARY"
+              tail -n 15 "$LOG" | sed 's/^/    /' >> "$SUMMARY"
+            fi
+            rm -rf /home/builder/.termux-build/*/build \
+                   /home/builder/.termux-build/*/src \
+                   /home/builder/.termux-build/*/tmp \
+                   "$LOG" 2>/dev/null || true
+          done
+          BATCH_SH
+          chmod 755 run_batch.sh
+
+          docker exec -u builder -e HOME=/home/builder termux-builder \
+            bash /home/builder/termux-packages/run_batch.sh "$START_IDX" "$BATCH_SZ" || true
+
+          docker rm -f termux-builder >/dev/null 2>&1 || true
+          sudo chown -R $(id -u):$(id -g) . || true
+          mkdir -p ../pack_out
+          cp -f output/*.deb ../pack_out/ 2>/dev/null || true
+          cp -f batch_*_status.txt ../pack_out/ 2>/dev/null || true
+
+      - name: Publish to apt-arm64 & Trigger Next Batch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          START_IDX: "${{ inputs.start_index }}"
+          BATCH_SZ: "${{ inputs.batch_size }}"
+          AUTO_CHAIN: "${{ inputs.auto_chain }}"
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq dpkg-dev apt-utils xz-utils
+
+          mkdir -p raw_debs apt_repo
+          gh release download apt-arm64 -p "*.deb" -D raw_debs -R "${{ github.repository }}" 2>/dev/null || true
+          cp -f pack_out/*.deb raw_debs/ 2>/dev/null || true
+          cp -f pack_out/batch_*_status.txt . 2>/dev/null || true
+
+          python3 - << 'PYEOF'
+          import os, re, shutil
+          src, dst = "raw_debs", "apt_repo"
+          seen = {}
+          for fn in sorted(os.listdir(src)):
+              if not fn.endswith(".deb"):
+                  continue
+              safe = re.sub(r"[^A-Za-z0-9._-]", "-", fn)
+              seen[safe] = os.path.join(src, fn)
+          for safe, full in seen.items():
+              shutil.copy2(full, os.path.join(dst, safe))
+          print("Total DEBs:", len(seen))
+          PYEOF
+
+          cd apt_repo
+          dpkg-scanpackages --multiversion . > Packages
+          gzip -9kf Packages
+          apt-ftparchive \
+            -o APT::FTPArchive::Release::Origin="PrimX" \
+            -o APT::FTPArchive::Release::Label="PrimX Native" \
+            -o APT::FTPArchive::Release::Suite="stable" \
+            -o APT::FTPArchive::Release::Architectures="aarch64 all" \
+            release . > ../Release
+          mv ../Release ./Release
+          cd ..
+
+          TAG="apt-arm64"
+          if ! gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release create "$TAG" -R "${{ github.repository }}" \
+              --target main \
+              --title "PrimX Native APT Repo (com.primx arm64)" \
+              --notes "Native com.primx aarch64 .deb packages and APT index."
+          fi
+          find apt_repo -maxdepth 1 -type f | sort | xargs -n 20 gh release upload "$TAG" --clobber -R "${{ github.repository }}"
+
+          LOG_FILE=$(ls -1 batch_*_status.txt 2>/dev/null | head -n 1 || true)
+          if [ -n "$LOG_FILE" ]; then
+            cp -f "$LOG_FILE" primx_batch_status.txt
+            gh release upload latest-log primx_batch_status.txt --clobber -R "${{ github.repository }}" 2>/dev/null || true
+          fi
+
+          NEXT_IDX=$((START_IDX + BATCH_SZ))
+          if [ "$AUTO_CHAIN" = "true" ] && [ "$NEXT_IDX" -lt 2500 ]; then
+            gh workflow run build_primx_all_batches.yml \
+              -R "${{ github.repository }}" \
+              -f start_index="$NEXT_IDX" \
+              -f batch_size="$BATCH_SZ" \
+              -f auto_chain="true" || true
+          fi
+
+
+
+
+
+
+
+
