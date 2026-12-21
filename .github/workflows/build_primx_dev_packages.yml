@@ -2,6 +2,20 @@ name: Build PrimX Native Dev Packages (com.primx)
 
 on:
   workflow_dispatch:
+    inputs:
+      target_pack:
+        description: "Which pack to build (all or single pack)"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - git
+          - tools-core
+          - tools-net
+          - python
+          - nodejs
+          - clang
   push:
     paths:
       - '.github/workflows/build_primx_dev_packages.yml'
@@ -12,36 +26,53 @@ permissions:
 jobs:
   build-pack:
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix:
         include:
-          - pack: tools
-            pkgs: "nano vim unzip zip which tree file jq wget rsync openssh tmux"
           - pack: git
             pkgs: "git make patch diffutils"
+            jobs: "4"
+          - pack: tools-core
+            pkgs: "nano unzip zip which tree file jq"
+            jobs: "4"
+          - pack: tools-net
+            pkgs: "wget rsync openssh tmux vim"
+            jobs: "2"
           - pack: python
             pkgs: "python"
+            jobs: "2"
           - pack: nodejs
             pkgs: "nodejs-lts"
+            jobs: "2"
           - pack: clang
             pkgs: "clang cmake ninja"
+            jobs: "2"
     steps:
       - name: Free Runner Disk Space
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.target_pack == 'all' || inputs.target_pack == matrix.pack }}
         run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/share/swift /usr/hostedtoolcache /usr/local/.ghcup /usr/local/share/boost /usr/local/share/powershell || true
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/share/swift \
+            /usr/hostedtoolcache /opt/hostedtoolcache /usr/local/.ghcup \
+            /usr/local/share/boost /usr/local/share/powershell \
+            /usr/local/lib/node_modules /var/cache/apt/archives/* || true
+          docker system prune -af || true
           df -h /
 
       - name: Clone & Configure com.primx
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.target_pack == 'all' || inputs.target_pack == matrix.pack }}
         run: |
           rm -rf termux-packages
           git clone --depth=1 -q https://github.com/termux/termux-packages.git termux-packages
           cd termux-packages
           sed -i 's/TERMUX_APP__PACKAGE_NAME="com.termux"/TERMUX_APP__PACKAGE_NAME="com.primx"/g' scripts/properties.sh
           sed -i 's/TERMUX_APP_PACKAGE="com.termux"/TERMUX_APP_PACKAGE="com.primx"/g' scripts/properties.sh
+          # greenwoodsoftware.com timeout fix: drop optional 'less' pager dep from git
+          sed -i -E '/TERMUX_PKG_DEPENDS=/s/\bless, *//g; /TERMUX_PKG_DEPENDS=/s/, *\bless\b//g' packages/git/build.sh
 
       - name: Build ${{ matrix.pack }} Packages (aarch64)
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.target_pack == 'all' || inputs.target_pack == matrix.pack }}
         working-directory: termux-packages
         run: |
           sudo modprobe fuse || true
@@ -75,35 +106,45 @@ jobs:
           OK_LIST=""
           FAIL_LIST=""
           for PKG in "$@"; do
-            echo "[Building $PKG...]"
+            echo "[Building $PKG...] Free disk: $(df -h / | awk 'NR==2{print $4}')"
             LOG="/tmp/build_${PKG}.log"
             if ./build-package.sh -a aarch64 "$PKG" > "$LOG" 2>&1; then
               echo "  [OK] $PKG" | tee -a "$SUMMARY"
               OK_LIST="$OK_LIST $PKG"
             else
               echo "  [FAIL] $PKG" | tee -a "$SUMMARY"
-              tail -n 12 "$LOG" | sed 's/^/    /' >> "$SUMMARY"
+              tail -n 25 "$LOG" | sed 's/^/    /' | tee -a "$SUMMARY"
               FAIL_LIST="$FAIL_LIST $PKG"
             fi
+            # Disk bachane ke liye temp build folders turant clean karo
+            rm -rf /home/builder/.termux-build/*/build \
+                   /home/builder/.termux-build/*/src \
+                   /home/builder/.termux-build/*/tmp \
+                   "$LOG" 2>/dev/null || true
           done
-          echo "OK:$OK_LIST | FAIL:$FAIL_LIST" >> "$SUMMARY"
+          echo "OK:$OK_LIST | FAIL:$FAIL_LIST" | tee -a "$SUMMARY"
           [ -n "$OK_LIST" ]
           BUILD_SH
           chmod 755 run_dev_pack.sh
 
           RC=0
-          docker exec -u builder -e HOME=/home/builder termux-builder \
+          docker exec -u builder \
+            -e HOME=/home/builder \
+            -e TERMUX_MAKE_PROCESSES="${{ matrix.jobs }}" \
+            termux-builder \
             bash /home/builder/termux-packages/run_dev_pack.sh "${{ matrix.pack }}" ${{ matrix.pkgs }} || RC=$?
+
           docker rm -f termux-builder >/dev/null 2>&1 || true
           sudo chown -R $(id -u):$(id -g) . || true
           mkdir -p ../pack_out
           cp -f output/*.deb ../pack_out/ 2>/dev/null || true
           cp -f pack_*_status.txt ../pack_out/ 2>/dev/null || true
+          df -h /
           ls -lh ../pack_out | head -n 30
           exit $RC
 
       - name: Upload Built DEBs
-        if: always()
+        if: ${{ always() && (github.event_name != 'workflow_dispatch' || inputs.target_pack == 'all' || inputs.target_pack == matrix.pack) }}
         uses: actions/upload-artifact@v4
         with:
           name: debs-${{ matrix.pack }}
@@ -120,16 +161,19 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq dpkg-dev apt-utils xz-utils
 
-      - name: Download Core & Built DEBs
+      - name: Download Existing & Core DEBs
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p raw_debs apt_repo
+          # Purane apt-arm64 DEBs preserve karo taaki kuch lost na ho
+          gh release download apt-arm64 -p "*.deb" -D raw_debs -R "${{ github.repository }}" 2>/dev/null || true
           if gh release download v1-native-arm64 -p "primx_core_debs_arm64.tar.xz" -D . -R "${{ github.repository }}" 2>/dev/null; then
             tar -xJf primx_core_debs_arm64.tar.xz -C raw_debs 2>/dev/null || true
           fi
 
       - name: Download Matrix Artifacts
+        continue-on-error: true
         uses: actions/download-artifact@v4
         with:
           path: matrix_artifacts
@@ -167,7 +211,7 @@ jobs:
           mv ../Release ./Release
           echo "Total DEBs in apt-arm64: $(ls -1 *.deb 2>/dev/null | wc -l)" | tee -a ../primx_dev_status.txt
 
-      - name: Publish apt-arm64 Release & 4KB Status
+      - name: Publish apt-arm64 Release & Status Log
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
