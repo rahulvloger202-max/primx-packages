@@ -136,13 +136,18 @@ jobs:
 
           docker rm -f termux-builder >/dev/null 2>&1 || true
           sudo chown -R $(id -u):$(id -g) . || true
-          mkdir -p ../pack_out
-          mkdir -p ../pack_bundle
-          for f in output/*.deb; do [ -f "$f" ] || continue; b=$(basename "$f"); cp -f "$f" "../pack_out/${b//[^A-Za-z0-9._-]/-}"; done
+          mkdir -p ../pack_out ../pack_bundle
+          for f in output/*.deb; do
+            [ -f "$f" ] || continue
+            bn="$(basename "$f")"
+            safe="$(printf '%s' "$bn" | sed 's/[^A-Za-z0-9._-]/-/g')"
+            cp -f "$f" "../pack_out/$safe"
+          done
           cp -f pack_*_status.txt ../pack_out/ 2>/dev/null || true
           tar -cf "../pack_bundle/pack_${{ matrix.pack }}.tar" -C ../pack_out . 2>/dev/null || true
           df -h /
           ls -lh ../pack_out | head -n 30
+          ls -lh ../pack_bundle
           exit $RC
 
       - name: Upload Built DEBs
@@ -184,11 +189,15 @@ jobs:
       - name: Build Clean Flat APT Index
         run: |
           mkdir -p matrix_unpacked new_debs
-          find matrix_artifacts -type f -name "pack_*.tar" -exec tar -xf {} -C matrix_unpacked \; 2>/dev/null || true
+          for tf in matrix_artifacts/pack_*.tar; do
+            [ -f "$tf" ] && tar -xf "$tf" -C matrix_unpacked 2>/dev/null || true
+          done
           find matrix_artifacts matrix_unpacked -type f -name "*.deb" -exec cp -f {} new_debs/ \; 2>/dev/null || true
           cp -f new_debs/*.deb raw_debs/ 2>/dev/null || true
           echo "=== PRIMX DEV PACKAGES STATUS ===" > primx_dev_status.txt
-          find matrix_artifacts matrix_unpacked -type f -name "pack_*_status.txt" -exec cat {} + >> primx_dev_status.txt 2>/dev/null || true
+          for sf in matrix_unpacked/pack_*_status.txt matrix_artifacts/pack_*_status.txt; do
+            [ -f "$sf" ] && cat "$sf" >> primx_dev_status.txt
+          done
 
           python3 - << 'PYEOF'
           import os, re, shutil
@@ -227,12 +236,24 @@ jobs:
               --title "PrimX Native APT Repo (com.primx arm64)" \
               --notes "Native com.primx aarch64 .deb packages and APT index."
           fi
+
           touch existing_assets.txt
-          gh release view "$TAG" -R "${{ github.repository }}" --json assets -q ".assets[].name" 2>/dev/null | sort -u > existing_assets.txt || true
+          gh release view "$TAG" -R "${{ github.repository }}" --json assets -q '.assets[].name' 2>/dev/null | sort -u > existing_assets.txt || true
           mkdir -p upload_stage
           cp -f apt_repo/Packages apt_repo/Packages.gz apt_repo/Release upload_stage/ 2>/dev/null || true
-          for f in new_debs/*.deb; do [ -f "$f" ] || continue; b=$(basename "$f"); s="${b//[^A-Za-z0-9._-]/-}"; [ -f "apt_repo/$s" ] && cp -f "apt_repo/$s" "upload_stage/$s"; done
-          for f in apt_repo/*.deb; do [ -f "$f" ] || continue; b=$(basename "$f"); grep -Fxq "$b" existing_assets.txt || cp -f "$f" "upload_stage/$b"; done
+          for f in new_debs/*.deb; do
+            [ -f "$f" ] || continue
+            safe="$(basename "$f" | sed 's/[^A-Za-z0-9._-]/-/g')"
+            [ -f "apt_repo/$safe" ] && cp -f "apt_repo/$safe" "upload_stage/$safe"
+          done
+          for f in apt_repo/*.deb; do
+            [ -f "$f" ] || continue
+            bn="$(basename "$f")"
+            if ! grep -Fxq "$bn" existing_assets.txt; then
+              cp -f "$f" "upload_stage/$bn"
+            fi
+          done
+          echo "Uploading $(ls -1 upload_stage | wc -l) files to $TAG..."
           find upload_stage -maxdepth 1 -type f | sort | xargs -r -n 15 gh release upload "$TAG" --clobber -R "${{ github.repository }}"
 
           LTAG="latest-log"
