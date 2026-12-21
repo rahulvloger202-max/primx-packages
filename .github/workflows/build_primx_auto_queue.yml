@@ -1,0 +1,248 @@
+name: Build PrimX Auto Queue (com.primx)
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      custom_packages:
+        description: "Optional space-separated packages to build now (leave empty for auto queue)"
+        required: false
+        default: ""
+      batch_size:
+        description: "How many pending queue packages to build in this run"
+        required: false
+        default: "4"
+  push:
+    paths:
+      - '.github/workflows/build_primx_auto_queue.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: primx-auto-queue
+  cancel-in-progress: false
+
+jobs:
+  build-batch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    outputs:
+      has_work: ${{ steps.select.outputs.has_work }}
+    steps:
+      - name: Select Pending Packages
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Master list of useful Termux dev/CLI/server packages
+          QUEUE=(
+            git clang vim neovim micro
+            golang rust php ruby lua54 nasm binutils
+            p7zip unrar proot bc mc btop fastfetch
+            nginx caddy mariadb redis cloudflared
+            imagemagick sox gdb git-lfs ltrace
+            iperf3 mosh screen ranger lf entr jq-static
+          )
+
+          gh release view apt-arm64 -R "${{ github.repository }}" --json assets -q '.assets[].name' > existing_assets.txt 2>/dev/null || touch existing_assets.txt
+          gh release download latest-log -p "primx_queue_failed.txt" -D . -R "${{ github.repository }}" 2>/dev/null || touch primx_queue_failed.txt
+
+          CUSTOM="${{ github.event.inputs.custom_packages }}"
+          LIMIT="${{ github.event.inputs.batch_size }}"
+          [ -z "$LIMIT" ] && LIMIT=4
+
+          SELECTED=""
+          COUNT=0
+
+          if [ -n "$CUSTOM" ]; then
+            SELECTED="$CUSTOM"
+          else
+            for PKG in "${QUEUE[@]}"; do
+              [ "$PKG" = "jq-static" ] && continue
+              if grep -qE "^${PKG}_.*\.deb$" existing_assets.txt; then
+                continue
+              fi
+              if grep -qx "$PKG" primx_queue_failed.txt; then
+                continue
+              fi
+              SELECTED="$SELECTED $PKG"
+              COUNT=$((COUNT + 1))
+              [ "$COUNT" -ge "$LIMIT" ] && break
+            done
+          fi
+
+          SELECTED="$(echo "$SELECTED" | xargs)"
+          echo "Selected batch: $SELECTED"
+          if [ -z "$SELECTED" ]; then
+            echo "has_work=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_work=true" >> "$GITHUB_OUTPUT"
+            echo "pkgs=$SELECTED" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Free Runner Disk Space
+        if: steps.select.outputs.has_work == 'true'
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/share/swift \
+            /usr/hostedtoolcache /opt/hostedtoolcache /usr/local/.ghcup \
+            /usr/local/share/boost /usr/local/share/powershell \
+            /usr/local/lib/node_modules /var/cache/apt/archives/* || true
+          docker system prune -af || true
+
+      - name: Clone & Configure com.primx
+        if: steps.select.outputs.has_work == 'true'
+        run: |
+          rm -rf termux-packages
+          git clone --depth=1 -q https://github.com/termux/termux-packages.git termux-packages
+          cd termux-packages
+          sed -i 's/TERMUX_APP__PACKAGE_NAME="com.termux"/TERMUX_APP__PACKAGE_NAME="com.primx"/g' scripts/properties.sh
+          sed -i 's/TERMUX_APP_PACKAGE="com.termux"/TERMUX_APP_PACKAGE="com.primx"/g' scripts/properties.sh
+
+      - name: Build Selected Batch (aarch64)
+        if: steps.select.outputs.has_work == 'true'
+        working-directory: termux-packages
+        run: |
+          sudo modprobe fuse || true
+          docker pull -q ghcr.io/termux/package-builder:latest
+          docker rm -f termux-builder >/dev/null 2>&1 || true
+          docker run -d --name termux-builder \
+            --device /dev/fuse \
+            --cap-add SYS_ADMIN \
+            --security-opt apparmor=unconfined \
+            --security-opt seccomp=unconfined \
+            -v "$PWD:/home/builder/termux-packages" \
+            -w /home/builder/termux-packages \
+            ghcr.io/termux/package-builder:latest \
+            sleep infinity >/dev/null
+
+          docker exec -u root termux-builder bash -c '
+            set -e
+            chmod 666 /dev/fuse || true
+            mkdir -p /data/data/com.primx/files/usr /data/data/com.primx/files/home /data/data/com.primx/cache
+            chown -R builder:builder /data/data /home/builder
+          '
+
+          cp -f ../primx_queue_failed.txt ./primx_queue_failed.txt 2>/dev/null || touch ./primx_queue_failed.txt
+
+          cat << 'BUILD_SH' > run_queue.sh
+          #!/usr/bin/env bash
+          set -u
+          git config --global --add safe.directory "*"
+          SUMMARY="/home/builder/termux-packages/primx_queue_status.txt"
+          FAILED="/home/builder/termux-packages/primx_queue_failed.txt"
+          echo "=== AUTO QUEUE BATCH ($(date -u +%Y-%m-%d_%H:%M_UTC)) ===" > "$SUMMARY"
+          for PKG in "$@"; do
+            echo "[Building $PKG...] Free disk: $(df -h / | awk 'NR==2{print $4}')"
+            LOG="/tmp/build_${PKG}.log"
+            if ./build-package.sh -a aarch64 "$PKG" > "$LOG" 2>&1; then
+              echo "  [OK] $PKG" | tee -a "$SUMMARY"
+              sed -i "/^${PKG}$/d" "$FAILED" 2>/dev/null || true
+            else
+              echo "  [FAIL] $PKG" | tee -a "$SUMMARY"
+              tail -n 20 "$LOG" | sed 's/^/    /' | tee -a "$SUMMARY"
+              grep -qx "$PKG" "$FAILED" || echo "$PKG" >> "$FAILED"
+            fi
+            rm -rf /home/builder/.termux-build/*/build \
+                   /home/builder/.termux-build/*/src \
+                   /home/builder/.termux-build/*/tmp \
+                   "$LOG" 2>/dev/null || true
+          done
+          BUILD_SH
+          chmod 755 run_queue.sh
+
+          docker exec -u builder \
+            -e HOME=/home/builder \
+            -e TERMUX_MAKE_PROCESSES="2" \
+            termux-builder \
+            bash /home/builder/termux-packages/run_queue.sh ${{ steps.select.outputs.pkgs }} || true
+
+          docker rm -f termux-builder >/dev/null 2>&1 || true
+          sudo chown -R $(id -u):$(id -g) . || true
+          mkdir -p ../batch_out
+          # Skip *-static_*.deb to stay well under GitHub 1000-asset release limit
+          find output -maxdepth 1 -type f -name "*.deb" ! -name "*-static_*.deb" -exec cp -f {} ../batch_out/ \; 2>/dev/null || true
+          cp -f primx_queue_status.txt primx_queue_failed.txt ../batch_out/ 2>/dev/null || true
+
+      - name: Upload Batch Artifact
+        if: always() && steps.select.outputs.has_work == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: queue-debs
+          path: batch_out/
+          if-no-files-found: ignore
+
+  publish-apt-repo:
+    needs: [build-batch]
+    if: always() && needs.build-batch.outputs.has_work == 'true'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: publish-apt-arm64
+      cancel-in-progress: false
+    steps:
+      - name: Install APT Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq dpkg-dev apt-utils xz-utils
+
+      - name: Download Existing DEBs & New Batch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p raw_debs apt_repo new_debs
+          gh release download apt-arm64 -p "*.deb" -D raw_debs -R "${{ github.repository }}" 2>/dev/null || true
+
+      - name: Fetch Batch Artifact
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: queue-debs
+          path: queue_artifacts
+
+      - name: Rebuild APT Index & Publish Only New DEBs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - << 'PYEOF'
+          import os, re, shutil
+
+          def sanitize(fn):
+              return re.sub(r"[^A-Za-z0-9._-]", "-", fn)
+
+          for fn in sorted(os.listdir("raw_debs")):
+              if fn.endswith(".deb"):
+                  shutil.copy2(os.path.join("raw_debs", fn), os.path.join("apt_repo", sanitize(fn)))
+
+          new_files = []
+          if os.path.isdir("queue_artifacts"):
+              for fn in sorted(os.listdir("queue_artifacts")):
+                  if fn.endswith(".deb"):
+                      safe = sanitize(fn)
+                      src = os.path.join("queue_artifacts", fn)
+                      shutil.copy2(src, os.path.join("apt_repo", safe))
+                      shutil.copy2(src, os.path.join("new_debs", safe))
+                      new_files.append(safe)
+          print("New DEBs added:", len(new_files))
+          PYEOF
+
+          cd apt_repo
+          dpkg-scanpackages --multiversion . > Packages
+          gzip -9kf Packages
+          apt-ftparchive \
+            -o APT::FTPArchive::Release::Origin="PrimX" \
+            -o APT::FTPArchive::Release::Label="PrimX Native" \
+            -o APT::FTPArchive::Release::Suite="stable" \
+            -o APT::FTPArchive::Release::Architectures="aarch64 all" \
+            release . > ../Release
+          mv ../Release ./Release
+          cd ..
+
+          TAG="apt-arm64"
+          cp -f apt_repo/Packages apt_repo/Packages.gz apt_repo/Release new_debs/
+          find new_debs -maxdepth 1 -type f | sort | xargs -n 20 gh release upload "$TAG" --clobber -R "${{ github.repository }}"
+
+          LTAG="latest-log"
+          for F in queue_artifacts/primx_queue_status.txt queue_artifacts/primx_queue_failed.txt; do
+            [ -f "$F" ] && gh release upload "$LTAG" "$F" --clobber -R "${{ github.repository }}" >/dev/null 2>&1 || true
+          done
