@@ -11,6 +11,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 240
     steps:
+      - name: Checkout Builder Repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
       - name: Free Runner Disk Space
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/share/swift /opt/hostedtoolcache /usr/local/.ghcup /usr/local/share/boost /usr/local/share/powershell || true
@@ -18,6 +23,7 @@ jobs:
 
       - name: Clone termux-packages
         run: |
+          rm -rf termux-packages
           git clone --depth=1 -q https://github.com/termux/termux-packages.git termux-packages
 
       - name: Configure Package Name to com.primx
@@ -102,7 +108,7 @@ jobs:
           cp -f primx_status.txt ../primx_status.txt 2>/dev/null || true
           exit $RC
 
-      - name: Repack Ultra-Compact .tar.xz + Core DEBs
+      - name: Repack Slim + Full .tar.xz & Core DEBs
         working-directory: termux-packages
         run: |
           mkdir -p ../release_out
@@ -147,7 +153,22 @@ jobs:
               f.write("com.primx\narm64-v8a\n")
           PYEOF
 
-          tar -C ../stage_usr -cf - usr | xz -9e -T0 > ../release_out/primx_native_arm64.tar.xz
+          tar -C ../stage_usr -cf - usr | xz -9e -T0 > ../release_out/primx_native_arm64_full.tar.xz
+
+          cp -a ../stage_usr ../stage_slim
+          SLIM="../stage_slim/usr"
+          rm -rf "$SLIM/share/doc" "$SLIM/share/man" "$SLIM/share/info" "$SLIM/share/gtk-doc" \
+                 "$SLIM/share/locale" "$SLIM/include" "$SLIM/lib/pkgconfig" 2>/dev/null || true
+          find "$SLIM/lib" -maxdepth 2 -type f -name "*.a" -delete 2>/dev/null || true
+          if [ -d "$SLIM/share/terminfo" ]; then
+            find "$SLIM/share/terminfo" -type f \
+              ! -name "xterm" ! -name "xterm-256color" ! -name "xterm-color" \
+              ! -name "linux" ! -name "dumb" ! -name "vt100" ! -name "ansi" \
+              ! -name "screen" ! -name "screen-256color" ! -name "tmux" ! -name "tmux-256color" \
+              -delete 2>/dev/null || true
+          fi
+          tar -C ../stage_slim -cf - usr | xz -9e -T0 > ../release_out/primx_native_arm64.tar.xz
+
           if [ -d output ] && ls output/*.deb >/dev/null 2>&1; then
             tar -C output -cf - . | xz -6 -T0 > ../release_out/primx_core_debs_arm64.tar.xz
           fi
@@ -156,12 +177,15 @@ jobs:
       - name: Publish to GitHub Releases
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           TAG="v1-native-arm64"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release_out/* --clobber
+          if gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" release_out/* --clobber -R "${{ github.repository }}"
           else
             gh release create "$TAG" release_out/* \
+              -R "${{ github.repository }}" \
+              --target main \
               --title "PrimX Native Termux Bootstrap (com.primx arm64)" \
               --notes "Native com.primx arm64-v8a bootstrap (zero PRoot) + core .deb packages."
           fi
@@ -171,15 +195,18 @@ jobs:
         if: always()
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           if [ ! -f primx_status.txt ]; then
             echo "Stopped before build step (status: ${{ job.status }})" > primx_status.txt
           fi
           TAG="latest-log"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" primx_status.txt --clobber >/dev/null
+          if gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" primx_status.txt --clobber -R "${{ github.repository }}" >/dev/null
           else
             gh release create "$TAG" primx_status.txt \
+              -R "${{ github.repository }}" \
+              --target main \
               --title "PrimX Latest Build Log (4KB)" \
               --notes "Compact status and error log for slow connections." >/dev/null
           fi
