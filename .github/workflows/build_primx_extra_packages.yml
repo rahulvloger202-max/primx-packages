@@ -90,6 +90,7 @@ jobs:
             set -e
             chmod 666 /dev/fuse || true
             mkdir -p /data/data/com.primx/files/usr /data/data/com.primx/files/home /data/data/com.primx/cache
+            printf "retry = 5\nretry-delay = 5\nconnect-timeout = 30\n" > /home/builder/.curlrc
             chown -R builder:builder /data/data /home/builder
           '
 
@@ -134,7 +135,7 @@ jobs:
           docker rm -f termux-builder >/dev/null 2>&1 || true
           sudo chown -R $(id -u):$(id -g) . || true
           mkdir -p ../pack_out
-          cp -f output/*.deb ../pack_out/ 2>/dev/null || true
+          for f in output/*.deb; do [ -f "$f" ] || continue; b="$(basename "$f")"; case "$b" in *-static_*.deb) continue ;; esac; s="$(printf '%s' "$b" | sed 's/[^A-Za-z0-9._-]/-/g')"; cp -f "$f" "../pack_out/$s"; done
           cp -f extra_*_status.txt ../pack_out/ 2>/dev/null || true
           df -h /
           ls -lh ../pack_out | head -n 30
