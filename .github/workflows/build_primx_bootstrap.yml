@@ -13,12 +13,12 @@ jobs:
     steps:
       - name: Free Runner Disk Space
         run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/share/swift /opt/hostedtoolcache/CodeQL || true
-          df -h
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/share/swift /opt/hostedtoolcache /usr/local/.ghcup /usr/local/share/boost /usr/local/share/powershell || true
+          df -h /
 
       - name: Clone termux-packages
         run: |
-          git clone --depth=1 https://github.com/termux/termux-packages.git termux-packages
+          git clone --depth=1 -q https://github.com/termux/termux-packages.git termux-packages
 
       - name: Configure Package Name to com.primx
         working-directory: termux-packages
@@ -31,8 +31,8 @@ jobs:
         working-directory: termux-packages
         run: |
           sudo modprobe fuse || true
-          docker pull ghcr.io/termux/package-builder:latest
-          docker rm -f termux-builder || true
+          docker pull -q ghcr.io/termux/package-builder:latest
+          docker rm -f termux-builder >/dev/null 2>&1 || true
           docker run -d --name termux-builder \
             --device /dev/fuse \
             --cap-add SYS_ADMIN \
@@ -41,7 +41,7 @@ jobs:
             -v "$PWD:/home/builder/termux-packages" \
             -w /home/builder/termux-packages \
             ghcr.io/termux/package-builder:latest \
-            sleep infinity
+            sleep infinity >/dev/null
 
           docker exec -u root termux-builder bash -c '
             set -e
@@ -50,14 +50,57 @@ jobs:
             chown -R builder:builder /data/data /home/builder
           '
 
-          docker exec -u builder -e HOME=/home/builder termux-builder bash -c '
-            set -e
-            git config --global --add safe.directory "*"
-            ./scripts/build-bootstraps.sh --architectures aarch64
-          '
+          cat << 'BUILD_SH' > run_primx_build.sh
+          #!/usr/bin/env bash
+          set -u
+          git config --global --add safe.directory "*"
+          LOG="/home/builder/termux-packages/primx_full.log"
+          SUMMARY="/home/builder/termux-packages/primx_status.txt"
+          : > "$LOG"
 
-          docker rm -f termux-builder || true
-          sudo chown -R $(id -u):$(id -g) .
+          ./scripts/build-bootstraps.sh --architectures aarch64 > "$LOG" 2>&1 &
+          BPID=$!
+          START_TS=$(date +%s)
+          TICK=0
+          while kill -0 "$BPID" 2>/dev/null; do
+            sleep 10
+            TICK=$((TICK + 10))
+            kill -0 "$BPID" 2>/dev/null || break
+            if [ $((TICK % 60)) -eq 0 ]; then
+              MINS=$(( ($(date +%s) - START_TS) / 60 ))
+              LAST_PKG=$(grep -E "Building |termux - building |Creating bootstrap|Failed to build" "$LOG" | tail -n 1 | cut -c1-100 || true)
+              FREE_DISK=$(df -h / | awk 'NR==2 {print $4}')
+              echo "[${MINS}m | free:${FREE_DISK}] ${LAST_PKG:-compiling...}"
+            fi
+          done
+
+          wait "$BPID"
+          RC=$?
+          if [ "$RC" -ne 0 ]; then
+            {
+              echo "=== PRIMX BUILD FAILED (exit=$RC) ==="
+              echo "Duration: $(( ($(date +%s) - START_TS) / 60 )) min | Disk Free: $(df -h / | awk 'NR==2 {print $4 " / " $2}')"
+              echo "--- Exact Last Error Lines ---"
+              tr '\r' '\n' < "$LOG" | sed -r 's/\x1B\[[0-9;]*[a-zA-Z]//g' | grep -vE '^[[:space:]]*$|^[[:space:]]*[0-9]+[[:space:]]+[0-9]+[[:space:]]' | tail -n 65
+            } | tee "$SUMMARY"
+            exit "$RC"
+          else
+            {
+              echo "=== PRIMX BUILD SUCCESS ==="
+              echo "Duration: $(( ($(date +%s) - START_TS) / 60 )) min | Disk Free: $(df -h / | awk 'NR==2 {print $4 " / " $2}')"
+            } | tee "$SUMMARY"
+          fi
+          BUILD_SH
+          chmod 755 run_primx_build.sh
+          touch primx_full.log primx_status.txt
+          chmod 666 primx_full.log primx_status.txt
+
+          RC=0
+          docker exec -u builder -e HOME=/home/builder termux-builder bash /home/builder/termux-packages/run_primx_build.sh || RC=$?
+          docker rm -f termux-builder >/dev/null 2>&1 || true
+          sudo chown -R $(id -u):$(id -g) . || true
+          cp -f primx_status.txt ../primx_status.txt 2>/dev/null || true
+          exit $RC
 
       - name: Repack Ultra-Compact .tar.xz + Core DEBs
         working-directory: termux-packages
@@ -65,10 +108,10 @@ jobs:
           mkdir -p ../release_out
           BOOT_ZIP=$(find . -maxdepth 3 -name "bootstrap-aarch64.zip" | head -n 1)
           if [ -z "$BOOT_ZIP" ]; then
-            echo "ERROR: bootstrap-aarch64.zip not found!"
+            echo "ERROR: bootstrap-aarch64.zip not found!" | tee -a ../primx_status.txt
             exit 1
           fi
-          echo "Found bootstrap: $BOOT_ZIP"
+          echo "Found bootstrap: $BOOT_ZIP" | tee -a ../primx_status.txt
           cp "$BOOT_ZIP" ../release_out/primx_bootstrap_arm64.zip
 
           python3 - "$BOOT_ZIP" ../stage_usr << 'PYEOF'
@@ -104,14 +147,11 @@ jobs:
               f.write("com.primx\narm64-v8a\n")
           PYEOF
 
-          echo "Verifying com.primx prefix inside native bash:"
-          strings ../stage_usr/usr/bin/bash | grep -m 3 "com.primx" || true
-
           tar -C ../stage_usr -cf - usr | xz -9e -T0 > ../release_out/primx_native_arm64.tar.xz
           if [ -d output ] && ls output/*.deb >/dev/null 2>&1; then
             tar -C output -cf - . | xz -6 -T0 > ../release_out/primx_core_debs_arm64.tar.xz
           fi
-          ls -lh ../release_out
+          ls -lh ../release_out | tee -a ../primx_status.txt
 
       - name: Publish to GitHub Releases
         env:
@@ -125,12 +165,21 @@ jobs:
               --title "PrimX Native Termux Bootstrap (com.primx arm64)" \
               --notes "Native com.primx arm64-v8a bootstrap (zero PRoot) + core .deb packages."
           fi
-          echo "Release URL: https://github.com/${{ github.repository }}/releases/tag/${TAG}" > release_links.txt
-          echo "Direct .tar.xz: https://github.com/${{ github.repository }}/releases/download/${TAG}/primx_native_arm64.tar.xz" >> release_links.txt
-          cat release_links.txt
+          echo "RELEASE_READY=https://github.com/${{ github.repository }}/releases/download/${TAG}/primx_native_arm64.tar.xz" | tee -a primx_status.txt
 
-      - name: Upload Tiny Release Info Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: primx-release-links
-          path: release_links.txt
+      - name: Publish Tiny Status Log (4KB)
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ ! -f primx_status.txt ]; then
+            echo "Stopped before build step (status: ${{ job.status }})" > primx_status.txt
+          fi
+          TAG="latest-log"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" primx_status.txt --clobber >/dev/null
+          else
+            gh release create "$TAG" primx_status.txt \
+              --title "PrimX Latest Build Log (4KB)" \
+              --notes "Compact status and error log for slow connections." >/dev/null
+          fi
