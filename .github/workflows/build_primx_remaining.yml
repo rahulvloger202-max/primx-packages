@@ -1,0 +1,153 @@
+name: Build PrimX Remaining Packages (com.primx)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-pack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pack: fast-missing
+            pkgs: "npm file wget rsync openssh tmux"
+            skip_existing: "true"
+          - pack: clang-llvm
+            pkgs: "libllvm"
+            skip_existing: "false"
+          - pack: java-17
+            pkgs: "libsndfile openjdk-17"
+            skip_existing: "false"
+          - pack: media-ffmpeg
+            pkgs: "ffmpeg"
+            skip_existing: "false"
+
+    steps:
+      - name: Free disk and clone termux-packages
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/share/swift /usr/local/share/boost
+          rm -rf termux-packages pack_out && mkdir -p pack_out
+          git clone --depth=1 -q https://github.com/termux/termux-packages.git termux-packages
+          sed -i 's/com\.termux/com.primx/g' termux-packages/scripts/properties.sh
+
+      - name: Fetch existing apt-arm64 list
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view apt-arm64 -R "${{ github.repository }}" --json assets -q '.assets[].name' > termux-packages/existing_assets.txt 2>/dev/null || touch termux-packages/existing_assets.txt
+
+      - name: Build pack in Docker
+        working-directory: termux-packages
+        run: |
+          cat << 'BUILD_SH' > run_pack.sh
+          #!/usr/bin/env bash
+          set -u
+          PACK="$1"; SKIP_EX="$2"; shift 2
+          SUMMARY="/home/builder/termux-packages/status_${PACK}.txt"
+          echo "=== PACK: $PACK ($(date -u +%Y-%m-%d_%H:%M_UTC)) ===" > "$SUMMARY"
+          sudo mkdir -p /data/data/com.primx/files/usr /data/data/com.primx/cache
+          sudo chown -R builder:builder /data/data/com.primx
+          resolve_pkg() {
+            for d in packages x11-packages root-packages; do [ -d "$d/$1" ] && echo "$1" && return 0; done
+            sub="$(find packages x11-packages root-packages -maxdepth 2 -name "${1}.subpackage.sh" 2>/dev/null | head -n 1)"
+            [ -n "$sub" ] && basename "$(dirname "$sub")" || echo "$1"
+          }
+          for REQ in "$@"; do
+            if [ "$SKIP_EX" = "true" ] && grep -qE "^${REQ}_.*\.deb$" existing_assets.txt; then
+              echo "  [SKIP] $REQ" | tee -a "$SUMMARY"; continue
+            fi
+            TARGET="$(resolve_pkg "$REQ")"
+            echo "[Build $REQ -> $TARGET] Free: $(df -h / | awk 'NR==2{print $4}')"
+            OK=0
+            for ATT in 1 2; do
+              LOG="/tmp/build_${TARGET}_${ATT}.log"
+              if ./build-package.sh -a aarch64 "$TARGET" > "$LOG" 2>&1; then OK=1; break; fi
+              grep -qE 'curl:|timed out|Failed to download|Could not resolve' "$LOG" && [ "$ATT" -eq 1 ] && sleep 15 && continue
+              break
+            done
+            if [ "$OK" -eq 1 ]; then
+              echo "  [OK] $REQ ($TARGET)" | tee -a "$SUMMARY"
+              if [ "$TARGET" = "libsndfile" ] && [ ! -f /data/data/com.primx/files/usr/lib/pkgconfig/sndfile.pc ]; then
+                for d in output/libsndfile*.deb; do [ -f "$d" ] && dpkg-deb -x "$d" /; done
+              fi
+            else
+              echo "  [FAIL] $REQ ($TARGET)" | tee -a "$SUMMARY"
+              tail -n 25 "$LOG" | sed 's/^/    /' >> "$SUMMARY"
+            fi
+            rm -rf /home/builder/.termux-build/* 2>/dev/null || true
+          done
+          BUILD_SH
+          chmod 755 run_pack.sh
+          docker run --rm -v "$PWD:/home/builder/termux-packages" -w /home/builder/termux-packages ghcr.io/termux/package-builder bash /home/builder/termux-packages/run_pack.sh "${{ matrix.pack }}" "${{ matrix.skip_existing }}" ${{ matrix.pkgs }} || true
+
+      - name: Pack DEBs into tar
+        if: always()
+        run: |
+          mkdir -p pack_debs pack_out
+          for f in termux-packages/output/*.deb; do
+            [ -f "$f" ] || continue
+            b="$(basename "$f")"; case "$b" in *-static_*.deb) continue ;; esac
+            cp -f "$f" "pack_debs/$(printf '%s' "$b" | sed 's/[^A-Za-z0-9._-]/-/g')"
+          done
+          ls pack_debs/*.deb >/dev/null 2>&1 && tar -cf "pack_out/debs_${{ matrix.pack }}.tar" -C pack_debs . || true
+          cp -f "termux-packages/status_${{ matrix.pack }}.txt" pack_out/ 2>/dev/null || echo "No status" > "pack_out/status_${{ matrix.pack }}.txt"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rem-${{ matrix.pack }}
+          path: pack_out
+          retention-days: 2
+
+  publish-apt-repo:
+    needs: build-pack
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: rem-*
+          merge-multiple: true
+          path: all_artifacts
+
+      - name: Merge DEBs and update apt-arm64
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq dpkg-dev
+          mkdir -p new_debs existing_idx
+          for t in all_artifacts/*.tar; do [ -f "$t" ] && tar -xf "$t" -C new_debs/; done
+          cat all_artifacts/status_*.txt > primx_remaining_status.txt 2>/dev/null || echo "No status" > primx_remaining_status.txt
+          if ls new_debs/*.deb >/dev/null 2>&1; then
+            mapfile -t DEBS < <(ls new_debs/*.deb)
+            for ((i=0; i<${#DEBS[@]}; i+=30)); do gh release upload apt-arm64 "${DEBS[@]:i:30}" -R "${{ github.repository }}" --clobber; done
+            gh release download apt-arm64 -p "Packages" -D existing_idx -R "${{ github.repository }}" 2>/dev/null || touch existing_idx/Packages
+            (cd new_debs && dpkg-scanpackages -m .) > new_Packages
+            python3 - << 'PY'
+          import gzip, hashlib, os, re
+          def parse(p):
+              r = {}
+              if not os.path.exists(p): return r
+              for b in re.split(r"\n\s*\n", open(p, errors="replace").read().strip()):
+                  b = b.strip()
+                  mp = re.search(r"^Package:\s*(.+)$", b, re.M)
+                  ma = re.search(r"^Architecture:\s*(.+)$", b, re.M)
+                  if mp: r[(mp.group(1).strip(), ma.group(1).strip() if ma else "aarch64")] = b
+              return r
+          m = parse("existing_idx/Packages"); a = parse("new_Packages"); m.update(a)
+          pb = ("\n\n".join(m[k] for k in sorted(m)) + "\n").encode()
+          gb = gzip.compress(pb, 9)
+          open("Packages", "wb").write(pb); open("Packages.gz", "wb").write(gb)
+          h = lambda d, x: hashlib.new(x, d).hexdigest()
+          open("Release", "w").write(f"Origin: PrimX-IDE\nLabel: PrimX-ARM64\nSuite: stable\nCodename: primx\nArchitectures: aarch64 all\nMD5Sum:\n {h(pb,'md5')} {len(pb)} Packages\n {h(gb,'md5')} {len(gb)} Packages.gz\nSHA256:\n {h(pb,'sha256')} {len(pb)} Packages\n {h(gb,'sha256')} {len(gb)} Packages.gz\n")
+          PY
+            echo "Total DEBs in apt-arm64: $(grep -c '^Package:' Packages)" >> primx_remaining_status.txt
+            gh release upload apt-arm64 Packages Packages.gz Release -R "${{ github.repository }}" --clobber
+          fi
+          gh release upload latest-log primx_remaining_status.txt -R "${{ github.repository }}" --clobber || true
+          cat primx_remaining_status.txt
