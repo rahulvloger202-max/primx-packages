@@ -79,11 +79,11 @@ jobs:
               echo "  [FAIL] $REQ ($TARGET)" | tee -a "$SUMMARY"
               tail -n 25 "$LOG" | sed 's/^/    /' >> "$SUMMARY"
             fi
-            rm -rf /home/builder/.termux-build/* 2>/dev/null || true
+            [ "$TARGET" != "libsndfile" ] && rm -rf /home/builder/.termux-build/* 2>/dev/null || true
           done
           BUILD_SH
           chmod 755 run_pack.sh
-          docker run --rm -v "$PWD:/home/builder/termux-packages" -w /home/builder/termux-packages ghcr.io/termux/package-builder bash /home/builder/termux-packages/run_pack.sh "${{ matrix.pack }}" "${{ matrix.skip_existing }}" ${{ matrix.pkgs }} || true
+          docker run --rm --privileged -v "$PWD:/home/builder/termux-packages" -w /home/builder/termux-packages ghcr.io/termux/package-builder bash /home/builder/termux-packages/run_pack.sh "${{ matrix.pack }}" "${{ matrix.skip_existing }}" ${{ matrix.pkgs }} || true
 
       - name: Pack DEBs into tar
         if: always()
