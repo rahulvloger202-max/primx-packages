@@ -1,0 +1,368 @@
+name: PrimX 24/7 Package Factory (com.primx)
+
+on:
+  workflow_dispatch:
+    inputs:
+      workers:
+        description: "Parallel workers (1-6)"
+        default: "6"
+        required: false
+      per_worker:
+        description: "Packages per worker per wave"
+        default: "20"
+        required: false
+      retry_failed:
+        description: "Reset failed list and retry? (true/false)"
+        default: "false"
+        required: false
+  schedule:
+    - cron: "15 */2 * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: primx-package-factory
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      has_work: ${{ steps.select.outputs.has_work }}
+      matrix: ${{ steps.select.outputs.matrix }}
+      remaining: ${{ steps.select.outputs.remaining }}
+    steps:
+      - name: Select pending packages across all shards
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          IN_WORKERS: ${{ github.event.inputs.workers }}
+          IN_PER: ${{ github.event.inputs.per_worker }}
+          IN_RETRY: ${{ github.event.inputs.retry_failed }}
+        run: |
+          git clone --depth=1 -q https://github.com/termux/termux-packages.git tp
+          python3 - << 'PY'
+          import gzip, json, os, re, subprocess
+
+          repo = os.environ["REPO"]
+          workers = max(1, min(6, int(os.environ.get("IN_WORKERS") or "6")))
+          per_w = max(1, min(40, int(os.environ.get("IN_PER") or "20")))
+          retry_failed = (os.environ.get("IN_RETRY") or "false").lower() == "true"
+
+          def sh(cmd):
+              return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+          done = set()
+          p = sh(["gh", "release", "list", "-R", repo, "--limit", "50", "--json", "tagName"])
+          tags = [x["tagName"] for x in json.loads(p.stdout or "[]") if re.match(r"^apt-arm64(-\d+)?$", x["tagName"])]
+          for t in tags:
+              os.makedirs("idx", exist_ok=True)
+              sh(["gh", "release", "download", t, "-p", "Packages.gz", "-D", "idx", "-R", repo, "--clobber"])
+              gz = "idx/Packages.gz"
+              if os.path.exists(gz):
+                  txt = gzip.open(gz, "rt", errors="replace").read()
+                  done.update(re.findall(r"^Package:\s*(\S+)", txt, re.M))
+                  os.remove(gz)
+              pv = sh(["gh", "release", "view", t, "-R", repo, "--json", "assets"])
+              for a in json.loads(pv.stdout or "{}").get("assets", []):
+                  if a["name"].endswith(".deb"):
+                      done.add(a["name"].split("_")[0])
+
+          sh(["gh", "release", "download", "latest-log", "-p", "factory_done.txt", "-D", ".", "-R", repo, "--clobber"])
+          if os.path.exists("factory_done.txt"):
+              done.update(l.strip() for l in open("factory_done.txt") if l.strip())
+
+          failed = set()
+          if not retry_failed:
+              sh(["gh", "release", "download", "latest-log", "-p", "factory_failed.txt", "-D", ".", "-R", repo, "--clobber"])
+              if os.path.exists("factory_failed.txt"):
+                  failed.update(l.strip() for l in open("factory_failed.txt") if l.strip())
+
+          quarantine = {
+              "chromium", "electron", "electron-nodejs", "firefox", "thunderbird",
+              "qt6-qtwebengine", "qt5-qtwebengine", "ghc", "rust", "swift",
+              "libreoffice", "blender", "godot", "kicad", "texlive-installer",
+              "llvm-mingw", "sage", "zig", "openjdk-17", "openjdk-21", "libllvm"
+          }
+
+          pending = []
+          for pkg in sorted(os.listdir("tp/packages")):
+              bsh = os.path.join("tp/packages", pkg, "build.sh")
+              if not os.path.isfile(bsh): continue
+              if pkg in done or pkg in failed or pkg in quarantine: continue
+              txt = open(bsh, errors="replace").read()
+              if re.search(r"TERMUX_PKG_(BLACKLISTED|EXCLUDED)_ARCHES=.*aarch64", txt): continue
+              pending.append(pkg)
+
+          batch = pending[:workers * per_w]
+          out_path = os.environ["GITHUB_OUTPUT"]
+          with open(out_path, "a") as f:
+              f.write(f"remaining={len(pending)}\n")
+              if not batch:
+                  f.write("has_work=false\n")
+                  f.write('matrix={"include":[]}\n')
+              else:
+                  buckets = [[] for _ in range(min(workers, len(batch)))]
+                  for i, pkg in enumerate(batch):
+                      buckets[i % len(buckets)].append(pkg)
+                  inc = [{"wid": i + 1, "pkgs": " ".join(b)} for i, b in enumerate(buckets) if b]
+                  f.write("has_work=true\n")
+                  f.write("matrix=" + json.dumps({"include": inc}, separators=(",", ":")) + "\n")
+          print(f"Already built: {len(done)} | Failed: {len(failed)} | Pending: {len(pending)} | This wave: {len(batch)}")
+          PY
+
+  build-worker:
+    needs: plan
+    if: needs.plan.outputs.has_work == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - name: Free runner disk and clone termux-packages
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/share/swift /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          rm -rf termux-packages pack_out && mkdir -p pack_out
+          git clone --depth=1 -q https://github.com/termux/termux-packages.git termux-packages
+          sed -i 's/com\.termux/com.primx/g' termux-packages/scripts/properties.sh
+
+      - name: Build assigned packages in Docker
+        working-directory: termux-packages
+        env:
+          WID: ${{ matrix.wid }}
+          WORKER_PKGS: ${{ matrix.pkgs }}
+        run: |
+          cat << 'WORKER_SH' > run_worker.sh
+          #!/usr/bin/env bash
+          set -u
+          SUMMARY="/home/builder/termux-packages/status_w${WID}.txt"
+          DONE_F="/home/builder/termux-packages/done_w${WID}.txt"
+          FAIL_F="/home/builder/termux-packages/failed_w${WID}.txt"
+          : > "$DONE_F"; : > "$FAIL_F"
+          echo "=== WORKER ${WID} ($(date -u +%Y-%m-%d_%H:%M_UTC)) ===" > "$SUMMARY"
+          sudo mkdir -p /data/data/com.primx/files/usr /data/data/com.primx/cache
+          sudo chown -R builder:builder /data/data/com.primx
+
+          START_TS=$(date +%s)
+          BUDGET_SEC=12000
+
+          for PKG in $WORKER_PKGS; do
+            ELAPSED=$(( $(date +%s) - START_TS ))
+            if [ "$ELAPSED" -ge "$BUDGET_SEC" ]; then
+              echo "  [STOP-TIME] Budget reached after ${ELAPSED}s, saving built DEBs" | tee -a "$SUMMARY"
+              break
+            fi
+            FREE_GB=$(df -BG / | awk 'NR==2{gsub(/G/,"",$4); print $4}')
+            if [ "${FREE_GB:-0}" -lt 6 ]; then
+              rm -rf /home/builder/.termux-build/* 2>/dev/null || true
+              FREE_GB=$(df -BG / | awk 'NR==2{gsub(/G/,"",$4); print $4}')
+              if [ "${FREE_GB:-0}" -lt 5 ]; then
+                echo "  [STOP-DISK] Low disk (${FREE_GB}G), saving built DEBs" | tee -a "$SUMMARY"
+                break
+              fi
+            fi
+
+            SAFE="${PKG//[^A-Za-z0-9._-]/_}"
+            echo "[W${WID}] Building $PKG (Free: ${FREE_GB}G, Elapsed: ${ELAPSED}s)"
+            OK=0; RC=1
+            for ATT in 1 2 3; do
+              LOG="/tmp/b_${SAFE}_${ATT}.log"
+              timeout --signal=TERM --kill-after=30 2700 ./build-package.sh -a aarch64 "$PKG" > "$LOG" 2>&1
+              RC=$?
+              if [ "$RC" -eq 0 ]; then OK=1; break; fi
+              if [ "$RC" -ne 124 ] && [ "$ATT" -lt 3 ] && grep -qE 'curl:|timed out|Failed to download|Could not resolve|Connection reset|502|503|504' "$LOG"; then
+                sleep 15; continue
+              fi
+              break
+            done
+
+            if [ "$OK" -eq 1 ]; then
+              echo "$PKG" >> "$DONE_F"
+              echo "  [OK] $PKG" | tee -a "$SUMMARY"
+            else
+              echo "$PKG" >> "$FAIL_F"
+              if [ "$RC" -eq 124 ]; then
+                echo "  [TIMEOUT] $PKG (>45m)" | tee -a "$SUMMARY"
+              else
+                echo "  [FAIL] $PKG (rc=$RC)" | tee -a "$SUMMARY"
+                tail -n 6 "$LOG" | sed 's/^/    /' >> "$SUMMARY"
+              fi
+            fi
+            rm -rf /home/builder/.termux-build/* /tmp/b_${SAFE}_*.log 2>/dev/null || true
+          done
+          WORKER_SH
+          chmod 755 run_worker.sh
+          docker run --rm --privileged \
+            -e WID="$WID" -e WORKER_PKGS="$WORKER_PKGS" \
+            -v "$PWD:/home/builder/termux-packages" \
+            -w /home/builder/termux-packages \
+            ghcr.io/termux/package-builder \
+            bash /home/builder/termux-packages/run_worker.sh || true
+
+      - name: Pack DEBs and worker logs
+        if: always()
+        run: |
+          mkdir -p pack_debs pack_out
+          for f in termux-packages/output/*.deb; do
+            [ -f "$f" ] || continue
+            b="$(basename "$f")"
+            case "$b" in *-static_*.deb) continue ;; esac
+            cp -f "$f" "pack_debs/$(printf '%s' "$b" | sed 's/[^A-Za-z0-9._-]/-/g')"
+          done
+          ls pack_debs/*.deb >/dev/null 2>&1 && tar -cf "pack_out/debs_w${{ matrix.wid }}.tar" -C pack_debs . || true
+          for t in status done failed; do
+            cp -f "termux-packages/${t}_w${{ matrix.wid }}.txt" pack_out/ 2>/dev/null || touch "pack_out/${t}_w${{ matrix.wid }}.txt"
+          done
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fac-w${{ matrix.wid }}
+          path: pack_out
+          retention-days: 2
+
+  publish-shards:
+    needs: [plan, build-worker]
+    if: always() && needs.plan.outputs.has_work == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: fac-w*
+          merge-multiple: true
+          path: all_artifacts
+
+      - name: Auto-shard upload and update APT indexes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REM_BEFORE: ${{ needs.plan.outputs.remaining }}
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq dpkg-dev
+          mkdir -p new_debs all_artifacts
+          for t in all_artifacts/*.tar; do [ -f "$t" ] && tar -xf "$t" -C new_debs/; done
+          python3 - << 'PY'
+          import email.utils, glob, gzip, hashlib, json, os, re, shutil, subprocess, time
+
+          repo = os.environ["REPO"]
+          MAX_ASSETS = 900
+
+          def sh(cmd, retries=1):
+              for i in range(retries):
+                  p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                  if p.returncode == 0 or i == retries - 1:
+                      return p
+                  time.sleep(10)
+              return p
+
+          sh(["gh", "release", "download", "latest-log", "-p", "factory_done.txt", "-D", ".", "-R", repo, "--clobber"])
+          sh(["gh", "release", "download", "latest-log", "-p", "factory_failed.txt", "-D", ".", "-R", repo, "--clobber"])
+
+          done = set(l.strip() for l in open("factory_done.txt") if l.strip()) if os.path.exists("factory_done.txt") else set()
+          failed = set(l.strip() for l in open("factory_failed.txt") if l.strip()) if os.path.exists("factory_failed.txt") else set()
+          for f in glob.glob("all_artifacts/done_w*.txt"):
+              done.update(l.strip() for l in open(f) if l.strip())
+          for f in glob.glob("all_artifacts/failed_w*.txt"):
+              failed.update(l.strip() for l in open(f) if l.strip())
+          failed -= done
+          open("factory_done.txt", "w").write("\n".join(sorted(done)) + ("\n" if done else ""))
+          open("factory_failed.txt", "w").write("\n".join(sorted(failed)) + ("\n" if failed else ""))
+
+          p = sh(["gh", "release", "list", "-R", repo, "--limit", "50", "--json", "tagName"])
+          tags = [x["tagName"] for x in json.loads(p.stdout or "[]") if re.match(r"^apt-arm64(-\d+)?$", x["tagName"])]
+          def snum(t): return 1 if t == "apt-arm64" else int(t.split("-")[-1])
+          tags.sort(key=snum)
+          if not tags: tags = ["apt-arm64"]
+
+          shard_assets, all_debs = {}, set()
+          for t in tags:
+              pv = sh(["gh", "release", "view", t, "-R", repo, "--json", "assets"])
+              aset = {a["name"] for a in json.loads(pv.stdout or "{}").get("assets", [])}
+              shard_assets[t] = aset
+              all_debs.update(x for x in aset if x.endswith(".deb"))
+
+          def ensure_shard(n):
+              tag = "apt-arm64" if n == 1 else f"apt-arm64-{n}"
+              if tag not in shard_assets:
+                  sh(["gh", "release", "create", tag, "-R", repo, "--title", f"PrimX Native APT ARM64 Shard {n}", "--notes", f"Auto-sharded native com.primx APT repository (Shard {n})."], retries=3)
+                  shard_assets[tag] = set()
+                  tags.append(tag)
+              return tag
+
+          cur_n = snum(tags[-1])
+          active = ensure_shard(cur_n)
+          while len(shard_assets[active]) >= MAX_ASSETS:
+              cur_n += 1
+              active = ensure_shard(cur_n)
+
+          assign = {}
+          for deb in sorted(glob.glob("new_debs/*.deb")):
+              bn = os.path.basename(deb)
+              if bn in all_debs: continue
+              while len(shard_assets[active]) >= MAX_ASSETS:
+                  cur_n += 1
+                  active = ensure_shard(cur_n)
+              assign.setdefault(active, []).append(deb)
+              shard_assets[active].add(bn)
+              all_debs.add(bn)
+
+          def parse_stanzas(path):
+              r = {}
+              if not os.path.exists(path): return r
+              raw = open(path, errors="replace").read().strip()
+              if not raw: return r
+              for b in re.split(r"\n\s*\n", raw):
+                  b = b.strip()
+                  mp = re.search(r"^Package:\s*(.+)$", b, re.M)
+                  ma = re.search(r"^Architecture:\s*(.+)$", b, re.M)
+                  if mp: r[(mp.group(1).strip(), ma.group(1).strip() if ma else "aarch64")] = b
+              return r
+
+          shard_summary = []
+          for shard, files in assign.items():
+              print(f"Uploading {len(files)} DEBs to {shard}...")
+              for i in range(0, len(files), 25):
+                  sh(["gh", "release", "upload", shard, *files[i:i+25], "-R", repo, "--clobber"], retries=3)
+              sdir = f"scan_{shard}"
+              idir = f"idx_{shard}"
+              os.makedirs(sdir, exist_ok=True); os.makedirs(idir, exist_ok=True)
+              for f in files: shutil.copy2(f, os.path.join(sdir, os.path.basename(f)))
+              sh(["gh", "release", "download", shard, "-p", "Packages", "-D", idir, "-R", repo, "--clobber"])
+              new_p = sh(["dpkg-scanpackages", "-m", "."])
+              new_p = subprocess.run(["dpkg-scanpackages", "-m", "."], cwd=sdir, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+              open(f"{idir}/new_Packages", "w").write(new_p.stdout)
+              merged = parse_stanzas(f"{idir}/Packages")
+              merged.update(parse_stanzas(f"{idir}/new_Packages"))
+              pb = ("\n\n".join(merged[k] for k in sorted(merged)) + "\n").encode()
+              gb = gzip.compress(pb, 9)
+              open(f"{idir}/Packages", "wb").write(pb)
+              open(f"{idir}/Packages.gz", "wb").write(gb)
+              h = lambda d, x: hashlib.new(x, d).hexdigest()
+              dt = email.utils.formatdate(usegmt=True).replace("GMT", "UTC")
+              rel = (
+                  f"Origin: PrimX-IDE\nLabel: PrimX-ARM64\nSuite: stable\nCodename: primx\n"
+                  f"Date: {dt}\nArchitectures: aarch64 all\n"
+                  f"MD5Sum:\n {h(pb,'md5')} {len(pb)} Packages\n {h(gb,'md5')} {len(gb)} Packages.gz\n"
+                  f"SHA256:\n {h(pb,'sha256')} {len(pb)} Packages\n {h(gb,'sha256')} {len(gb)} Packages.gz\n"
+              )
+              open(f"{idir}/Release", "w").write(rel)
+              sh(["gh", "release", "upload", shard, f"{idir}/Packages", f"{idir}/Packages.gz", f"{idir}/Release", "-R", repo, "--clobber"], retries=3)
+              shard_summary.append(f"  {shard}: +{len(files)} DEBs (total indexed: {len(merged)})")
+
+          lines = [
+              f"=== PRIMX FACTORY WAVE ({email.utils.formatdate(usegmt=True).replace('GMT', 'UTC')}) ===",
+              f"Shards Active: {', '.join(tags)} | Total DEBs across shards: {len(all_debs)}",
+              f"Factory Done: {len(done)} | Factory Failed: {len(failed)} | Pending before wave: {os.environ.get('REM_BEFORE', '?')}",
+              *shard_summary,
+              ""
+          ]
+          for sf in sorted(glob.glob("all_artifacts/status_w*.txt")):
+              lines.append(open(sf, errors="replace").read().strip())
+          open("factory_status.txt", "w").write("\n".join(lines) + "\n")
+          sh(["gh", "release", "upload", "latest-log", "factory_status.txt", "factory_done.txt", "factory_failed.txt", "-R", repo, "--clobber"], retries=3)
+          print(open("factory_status.txt").read())
+          PY
