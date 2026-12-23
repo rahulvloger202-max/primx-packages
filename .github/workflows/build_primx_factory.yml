@@ -157,7 +157,7 @@ jobs:
             fi
             FREE_GB=$(df -BG / | awk 'NR==2{gsub(/G/,"",$4); print $4}')
             if [ "${FREE_GB:-0}" -lt 6 ]; then
-              rm -rf /home/builder/.termux-build/* 2>/dev/null || true
+              find /home/builder/.termux-build -mindepth 1 -maxdepth 1 ! -name '_*' -exec rm -rf {} + 2>/dev/null || true
               FREE_GB=$(df -BG / | awk 'NR==2{gsub(/G/,"",$4); print $4}')
               if [ "${FREE_GB:-0}" -lt 5 ]; then
                 echo "  [STOP-DISK] Low disk (${FREE_GB}G), saving built DEBs" | tee -a "$SUMMARY"
@@ -191,7 +191,7 @@ jobs:
                 tail -n 6 "$LOG" | sed 's/^/    /' >> "$SUMMARY"
               fi
             fi
-            rm -rf /home/builder/.termux-build/* /tmp/b_${SAFE}_*.log 2>/dev/null || true
+            find /home/builder/.termux-build -mindepth 1 -maxdepth 1 ! -name '_*' -exec rm -rf {} + 2>/dev/null || true; rm -f /tmp/b_${SAFE}_*.log 2>/dev/null || true
           done
           WORKER_SH
           chmod 755 run_worker.sh
