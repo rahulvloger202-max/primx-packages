@@ -18,7 +18,7 @@ on:
       start_letter:
         description: "Start from letter (a-z, already built auto-skip honge)"
         required: true
-        default: "p"
+        default: "a"
         type: string
       retry_failed:
         description: "Retry packages listed in latest-log/factory_failed.txt?"
