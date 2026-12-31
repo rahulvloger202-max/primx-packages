@@ -11,7 +11,7 @@ from pathlib import Path
 
 SHARD_REGEX = re.compile(r"^apt-arm64(?:-(\d+))?$")
 SHARD_ASSET_LIMIT = 850
-PER_PKG_TIMEOUT_SEC = 2700
+PER_PKG_TIMEOUT_SEC = 12600  # 3.5 hours max for heavy compilers (rust/swift/zig)
 
 
 def run_cmd(cmd, cwd=None, timeout=None, check=False, capture=False):
@@ -119,8 +119,8 @@ def patch_termux_for_primx(termux_dir: Path):
     props_file = termux_dir / "scripts" / "properties.sh"
     text = props_file.read_text(encoding="utf-8")
     text = re.sub(
-        r'(TERMUX_APP_+PACKAGE(?:_NAME)?\s*=\s*["\'])com\.termux(["\'])',
-        r'\1com.primx\2',
+        r'(TERMUX_APP_+PACKAGE(?:_NAME)?[^\n]*?)com\.termux',
+        r'\1com.primx',
         text,
     )
     text = text.replace("/data/data/com.termux", "/data/data/com.primx")
@@ -130,18 +130,47 @@ def patch_termux_for_primx(termux_dir: Path):
 
 
 def init_docker_env(termux_dir: Path):
-    init_script = (
-        "sudo mkdir -p /data/data/com.primx/files/usr /data/data/com.primx/files/home "
-        "/data/data/.built-packages /home/builder/primx-preload && "
-        "sudo chown -R $(id -u):$(id -g) /data/data /home/builder/primx-preload"
+    # Try direct creation as builder user (zero sudo-rs dependency)
+    builder_init = (
+        "mkdir -p /data/data/com.primx/files/usr /data/data/com.primx/files/home "
+        "/data/data/.built-packages /home/builder/primx-preload"
     )
     res = run_cmd(
-        ["./scripts/run-docker.sh", "bash", "-c", init_script],
+        ["./scripts/run-docker.sh", "bash", "-c", builder_init],
         cwd=str(termux_dir),
         check=False,
     )
-    if res.returncode != 0:
-        raise RuntimeError(f"Docker container init failed with code {res.returncode}")
+    if res.returncode == 0:
+        print("[SETUP] Initialized /data/data/com.primx as builder user (no sudo).", flush=True)
+        return
+
+    # Fallback: host-side docker exec -u 0 (bypasses container sudo-rs completely)
+    print("[SETUP] Builder mkdir needs root ownership; falling back to docker exec -u 0...", flush=True)
+    cid_res = run_cmd(
+        ["docker", "ps", "-q", "--filter", "name=termux-package-builder"],
+        capture=True,
+        check=False,
+    )
+    cid = (cid_res.stdout or "").strip().splitlines()[0] if (cid_res.stdout or "").strip() else ""
+    if not cid:
+        cid_res = run_cmd(["docker", "ps", "-lq"], capture=True, check=False)
+        cid = (cid_res.stdout or "").strip().splitlines()[0] if (cid_res.stdout or "").strip() else ""
+    if not cid:
+        raise RuntimeError(f"Docker container init failed (code {res.returncode}) and no container found")
+
+    root_init = (
+        "mkdir -p /data/data/com.primx/files/usr /data/data/com.primx/files/home "
+        "/data/data/.built-packages /home/builder/primx-preload && "
+        "chown -R builder:builder /data /home/builder/primx-preload"
+    )
+    res2 = run_cmd(
+        ["docker", "exec", "-u", "0", cid, "bash", "-c", root_init],
+        cwd=str(termux_dir),
+        check=False,
+    )
+    if res2.returncode != 0:
+        raise RuntimeError(f"Docker root dir setup failed with code {res2.returncode}")
+    print(f"[SETUP] Initialized /data/data/com.primx via docker exec -u 0 ({cid}).", flush=True)
 
 
 def get_pkg_and_subpkg_names(termux_dir: Path, pkg_name: str):
@@ -357,8 +386,8 @@ def main():
             encoding="utf-8",
         )
 
+    flush_logs()
     if not my_pkgs:
-        flush_logs()
         return
 
     patch_termux_for_primx(termux_dir)
