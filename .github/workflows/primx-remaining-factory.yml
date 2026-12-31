@@ -1,0 +1,192 @@
+name: PrimX Remaining Packages Factory
+
+on:
+  workflow_dispatch:
+    inputs:
+      worker_count:
+        description: "Parallel workers (1 to 6)"
+        required: true
+        default: "4"
+        type: choice
+        options:
+          - "1"
+          - "2"
+          - "3"
+          - "4"
+          - "5"
+          - "6"
+      start_letter:
+        description: "Start from letter (a-z, already built auto-skip honge)"
+        required: true
+        default: "p"
+        type: string
+      retry_failed:
+        description: "Retry packages listed in latest-log/factory_failed.txt?"
+        required: true
+        default: false
+        type: boolean
+      max_hours:
+        description: "Soft timeout per worker in hours (safe max 4.5)"
+        required: true
+        default: "4.5"
+        type: string
+      force_reindex_all:
+        description: "Rebuild APT index for ALL apt-arm64* shards"
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: primx-remaining-factory
+  cancel-in-progress: false
+
+jobs:
+  plan-queue:
+    name: Plan Remaining Queue
+    runs-on: ubuntu-latest
+    outputs:
+      worker_indices: ${{ steps.make-matrix.outputs.worker_indices }}
+      remaining_count: ${{ steps.plan.outputs.remaining_count }}
+    steps:
+      - name: Checkout primx-packages repo
+        uses: actions/checkout@v4
+
+      - name: Shallow clone termux-packages
+        run: |
+          git clone --depth 1 https://github.com/termux/termux-packages.git /tmp/termux-packages
+
+      - name: Generate auto-diff remaining queue
+        id: plan
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          mkdir -p /tmp/primx-plan
+          python3 scripts/primx_queue_builder.py \
+            --repo "$GITHUB_REPOSITORY" \
+            --termux-dir /tmp/termux-packages \
+            --out-dir /tmp/primx-plan \
+            --start-letter "${{ inputs.start_letter }}" \
+            ${{ inputs.retry_failed && '--retry-failed' || '' }}
+          REMAINING=$(python3 -c "import json; print(len(json.load(open('/tmp/primx-plan/remaining_queue.json'))))")
+          echo "remaining_count=$REMAINING" >> "$GITHUB_OUTPUT"
+          cat /tmp/primx-plan/plan_summary.txt
+
+      - name: Build dynamic worker matrix
+        id: make-matrix
+        run: |
+          COUNT="${{ inputs.worker_count }}"
+          REM="${{ steps.plan.outputs.remaining_count }}"
+          if [ "$REM" -eq 0 ]; then
+            echo "worker_indices=[]" >> "$GITHUB_OUTPUT"
+          else
+            MATRIX=$(python3 -c "import json; n=min(int('$COUNT'), int('$REM')); print(json.dumps(list(range(n))))")
+            echo "worker_indices=$MATRIX" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload build plan artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: primx-build-plan
+          path: /tmp/primx-plan/
+          retention-days: 2
+
+  build-workers:
+    name: Worker ${{ matrix.worker_id }}
+    needs: plan-queue
+    if: ${{ needs.plan-queue.outputs.remaining_count != '0' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        worker_id: ${{ fromJson(needs.plan-queue.outputs.worker_indices) }}
+    steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/share/swift
+          sudo docker system prune -af || true
+          df -h
+
+      - name: Checkout primx-packages repo
+        uses: actions/checkout@v4
+
+      - name: Download build plan
+        uses: actions/download-artifact@v4
+        with:
+          name: primx-build-plan
+          path: /tmp/primx-plan
+
+      - name: Clone termux-packages
+        run: |
+          git clone --depth 1 https://github.com/termux/termux-packages.git /tmp/termux-packages
+
+      - name: Run PrimX package build worker
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          mkdir -p /tmp/worker-out
+          WORKER_TOTAL=$(python3 -c "import json; print(len(json.loads('${{ needs.plan-queue.outputs.worker_indices }}')))")
+          python3 scripts/primx_worker.py \
+            --repo "$GITHUB_REPOSITORY" \
+            --termux-dir /tmp/termux-packages \
+            --plan-dir /tmp/primx-plan \
+            --out-dir /tmp/worker-out \
+            --worker-id "${{ matrix.worker_id }}" \
+            --worker-count "$WORKER_TOTAL" \
+            --max-hours "${{ inputs.max_hours }}"
+
+      - name: Upload worker logs artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: worker-result-${{ matrix.worker_id }}
+          path: /tmp/worker-out/
+          retention-days: 2
+
+  finalize-and-index:
+    name: Merge Logs & Sync APT Index
+    needs: [plan-queue, build-workers]
+    if: always() && needs.plan-queue.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout primx-packages repo
+        uses: actions/checkout@v4
+
+      - name: Download build plan
+        uses: actions/download-artifact@v4
+        with:
+          name: primx-build-plan
+          path: /tmp/primx-plan
+
+      - name: Download all worker logs
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: worker-result-*
+          path: /tmp/all-workers
+          merge-multiple: false
+
+      - name: Install dpkg-dev for Packages index
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq dpkg-dev gzip
+
+      - name: Sync latest-log and rebuild APT indices
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          python3 scripts/primx_index_sync.py \
+            --repo "$GITHUB_REPOSITORY" \
+            --plan-dir /tmp/primx-plan \
+            --workers-dir /tmp/all-workers \
+            ${{ inputs.force_reindex_all && '--force-reindex-all' || '' }}
